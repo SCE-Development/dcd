@@ -1,13 +1,22 @@
 import sqlite3
 import re
+import os
+import secrets
 from contextlib import contextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel
 from prometheus_client import Counter, generate_latest
 
+API_KEY = os.environ["API_KEY"]  # fail fast at startup if missing
+
 app = FastAPI(title="Door Code Distributor")
+
+
+def require_api_key(x_api_key: str | None = Header(default=None)):
+    if x_api_key is None or not secrets.compare_digest(x_api_key, API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 DOOR_CODE_SUCCESS = Counter("get_door_code_success_total", "Successful door code distributions")
 DOOR_CODE_FAILURE = Counter("get_door_code_failure_total", "Failed door code distributions")
@@ -58,7 +67,16 @@ class DoorCodeResponse(BaseModel):
     code: str
 
 
-@app.post("/ingestCodes", response_model=IngestResponse)
+class CodeEntry(BaseModel):
+    code: str
+    use_count: int
+
+
+class UpdateUseCountRequest(BaseModel):
+    code: str
+
+
+@app.post("/ingestCodes", response_model=IngestResponse, dependencies=[Depends(require_api_key)])
 def ingest_codes(req: IngestRequest):
     lines = [line.strip() for line in req.codes.splitlines() if line.strip()]
     added = 0
@@ -103,6 +121,29 @@ def get_door_code():
 
     DOOR_CODE_SUCCESS.inc()
     return DoorCodeResponse(code=row[0])
+
+
+@app.get("/codes", response_model=list[CodeEntry], dependencies=[Depends(require_api_key)])
+def list_codes():
+    with get_db() as conn:
+        rows = conn.execute("SELECT code, use_count FROM codes ORDER BY code").fetchall()
+    return [CodeEntry(code=code, use_count=use_count) for code, use_count in rows]
+
+
+@app.post("/updateUseCount", response_model=CodeEntry, dependencies=[Depends(require_api_key)])
+def update_use_count(req: UpdateUseCountRequest):
+    """Record a code that was assigned outside /getDoorCode (e.g. manually by an officer)."""
+    with get_db() as conn:
+        row = conn.execute(
+            "UPDATE codes SET use_count = use_count + 1 WHERE code = ? RETURNING code, use_count",
+            (req.code.strip(),),
+        ).fetchone()
+        conn.commit()
+
+    if row is None:
+        raise HTTPException(status_code=404, detail="Code not found")
+
+    return CodeEntry(code=row[0], use_count=row[1])
 
 
 @app.get("/metrics")

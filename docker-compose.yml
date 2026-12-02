@@ -1,6 +1,7 @@
 services:
   dcd:
     build: .
+    env_file: .env
     ports:
       - "5999:5999"
     volumes:
